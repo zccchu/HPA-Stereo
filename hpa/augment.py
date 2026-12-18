@@ -1,0 +1,177 @@
+import random
+
+import cv2
+import numpy as np
+from PIL import Image
+
+cv2.setNumThreads(0)
+cv2.ocl.setUseOpenCL(False)
+
+from torchvision.transforms import ColorJitter, Compose, functional
+
+
+class GammaJitter(object):
+    def __init__(self, gamma_min, gamma_max, gain_min=1.0, gain_max=1.0):
+        self.gamma_min, self.gamma_max, self.gain_min, self.gain_max = (
+            gamma_min,
+            gamma_max,
+            gain_min,
+            gain_max,
+        )
+
+    def __call__(self, sample):
+        gain = random.uniform(self.gain_min, self.gain_max)
+        gamma = random.uniform(self.gamma_min, self.gamma_max)
+        return functional.adjust_gamma(sample, gamma, gain)
+
+    def __repr__(self):
+        return f"Adjust Gamma {self.gamma_min}, ({self.gamma_max}) and Gain ({self.gain_min}, {self.gain_max})"
+
+
+class WHUAugmentation:
+    def __init__(
+        self,
+        crop_size,
+        min_scale=-0.2,
+        max_scale=0.5,
+        saturation_range=[0.7, 1.3],
+        gamma=[1, 1, 1, 1],
+        random_crop=True,
+        spatial_crop=True,
+    ):
+        # spatial augmentation params
+        self.crop_size = crop_size
+        self.spatial_crop = spatial_crop
+        self.random_crop = random_crop
+        self.min_scale = min_scale
+        self.max_scale = max_scale
+        self.spatial_aug_prob = 0.8
+        self.stretch_prob = 0.8
+        self.max_stretch = 0.2
+
+        # photometric augmentation params
+        self.photo_aug = Compose(
+            [
+                ColorJitter(
+                    brightness=0.3,
+                    contrast=0.3,
+                    saturation=saturation_range,
+                    hue=0.3 / 3.14,
+                ),
+                GammaJitter(*gamma),
+            ]
+        )
+        self.asymmetric_color_aug_prob = 0.2
+        self.eraser_aug_prob = 0.5
+
+    def jitter_pair(self, img1, img2):
+        image_stack = np.concatenate([img1, img2], axis=0)
+        image_stack = np.array(
+            self.photo_aug(Image.fromarray(image_stack)), dtype=np.uint8
+        )
+        img1, img2 = np.split(image_stack, 2, axis=0)
+        return img1, img2
+
+    def occlude_right(self, img1, img2):
+        ht, wd = img1.shape[:2]
+        if np.random.rand() < self.eraser_aug_prob:
+            mean_color = np.mean(img2.reshape(-1, 3), axis=0)
+            for _ in range(np.random.randint(1, 3)):
+                x0 = np.random.randint(0, wd)
+                y0 = np.random.randint(0, ht)
+                dx = np.random.randint(50, 100)
+                dy = np.random.randint(50, 100)
+                img2[y0 : y0 + dy, x0 : x0 + dx, :] = mean_color
+
+        return img1, img2
+
+    def resize_labels(self, flow, valid, fx=1.0, fy=1.0):
+        ht, wd = flow.shape[:2]
+        coords = np.meshgrid(np.arange(wd), np.arange(ht))
+        coords = np.stack(coords, axis=-1)
+
+        coords = coords.reshape(-1, 2).astype(np.float32)
+        flow = flow.reshape(-1, 2).astype(np.float32)
+        valid = valid.reshape(-1).astype(np.float32)
+
+        coords0 = coords[valid >= 1]
+        flow0 = flow[valid >= 1]
+
+        ht1 = int(round(ht * fy))
+        wd1 = int(round(wd * fx))
+
+        coords1 = coords0 * [fx, fy]
+        flow1 = flow0 * [fx, fy]
+
+        xx = np.round(coords1[:, 0]).astype(np.int32)
+        yy = np.round(coords1[:, 1]).astype(np.int32)
+
+        v = (xx > 0) & (xx < wd1) & (yy > 0) & (yy < ht1)
+        xx = xx[v]
+        yy = yy[v]
+        flow1 = flow1[v]
+
+        flow_img = np.zeros([ht1, wd1, 2], dtype=np.float32)
+        valid_img = np.zeros([ht1, wd1], dtype=np.int32)
+
+        flow_img[yy, xx] = flow1
+        valid_img[yy, xx] = 1
+
+        return flow_img, valid_img
+
+    def crop_pair(self, img1, img2, flow, valid):
+        ht, wd = img1.shape[:2]
+        if self.spatial_crop:
+            min_scale = np.maximum(
+                (self.crop_size[0] + 1) / float(ht), (self.crop_size[1] + 1) / float(wd)
+            )
+
+            scale = 2 ** np.random.uniform(self.min_scale, self.max_scale)
+            scale_x = np.clip(scale, min_scale, None)
+            scale_y = np.clip(scale, min_scale, None)
+
+            if (np.random.rand() < self.spatial_aug_prob) or (min_scale > 1):
+                img1 = cv2.resize(
+                    img1, None, fx=scale_x, fy=scale_y, interpolation=cv2.INTER_LINEAR
+                )
+                img2 = cv2.resize(
+                    img2, None, fx=scale_x, fy=scale_y, interpolation=cv2.INTER_LINEAR
+                )
+                flow, valid = self.resize_labels(flow, valid, fx=scale_x, fy=scale_y)
+
+        if not self.spatial_crop:
+            return img1, img2, flow, valid > 0
+
+        margin_y = 20
+        margin_x = 50
+        h_max = img1.shape[0] - self.crop_size[0]
+        w_max = img1.shape[1] - self.crop_size[1]
+        if self.random_crop:
+            y0 = np.random.randint(0, img1.shape[0] - self.crop_size[0] + margin_y)
+            x0 = np.random.randint(
+                -margin_x, img1.shape[1] - self.crop_size[1] + margin_x
+            )
+            y0 = np.clip(y0, 0, h_max)
+            x0 = np.clip(x0, 0, w_max)
+        else:
+            y0 = int(np.clip((img1.shape[0] - self.crop_size[0]) // 2, 0, h_max))
+            x0 = int(np.clip((img1.shape[1] - self.crop_size[1]) // 2, 0, w_max))
+
+        img1 = img1[y0 : y0 + self.crop_size[0], x0 : x0 + self.crop_size[1]]
+        img2 = img2[y0 : y0 + self.crop_size[0], x0 : x0 + self.crop_size[1]]
+        flow = flow[y0 : y0 + self.crop_size[0], x0 : x0 + self.crop_size[1]]
+        valid = valid[y0 : y0 + self.crop_size[0], x0 : x0 + self.crop_size[1]]
+
+        return img1, img2, flow, valid > 0
+
+    def __call__(self, img1, img2, flow, valid):
+        img1, img2 = self.jitter_pair(img1, img2)
+        img1, img2 = self.occlude_right(img1, img2)
+        img1, img2, flow, valid = self.crop_pair(img1, img2, flow, valid)
+
+        img1 = np.ascontiguousarray(img1)
+        img2 = np.ascontiguousarray(img2)
+        flow = np.ascontiguousarray(flow)
+        valid = np.ascontiguousarray(valid)
+
+        return img1, img2, flow, valid

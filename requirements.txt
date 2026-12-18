@@ -1,0 +1,10 @@
+torch>=2.1
+torchvision
+timm==0.6.13
+einops>=0.6
+numpy
+opencv-python
+Pillow
+PyYAML
+yacs==0.1.8
+tensorboard
